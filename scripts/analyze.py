@@ -151,8 +151,8 @@ def extract_derived_metrics(run_dir: Path, name: str):
     pb_1 = mean_pb(0.8, 1.2)
     pb_3 = mean_pb(2.8, 3.2)
     pb_45_98 = mean_pb(3.8, min(5.0, max_orb - 0.1))
-    pb_end_98 = mean_pb(max_orb - 1.5, max_orb - 0.15)
-    pb_end_95 = mean_pb(max_orb - 1.5, max_orb - 0.15, "pullback_p95_m", static_p95_off)
+    pb_end_98 = mean_pb(max_orb - 2.15, max_orb - 0.15)
+    pb_end_95 = mean_pb(max_orb - 2.15, max_orb - 0.15, "pullback_p95_m", static_p95_off)
 
     # Eulerian shear reversal, angular momentum flux, and independent half-tau edge pullback
     cnt = np.maximum(1.0, d["f"]["count"])
@@ -174,7 +174,8 @@ def extract_derived_metrics(run_dir: Path, name: str):
         idx_ring = np.where(tau_2d[j] > 0.25)[0]
         if len(idx_ring) > 0:
             x_half_edge[j] = d["x"][idx_ring[-1]]
-    m_d_end = (y_orb_d >= max_orb - 1.5) & (y_orb_d <= max_orb - 0.15)
+    # Average over an exact 2.00-orbit integer window to cancel radial wave-phase oscillation
+    m_d_end = (y_orb_d >= max_orb - 2.15) & (y_orb_d <= max_orb - 0.15)
     pb_tau_edge_end = float(np.mean((-x_half_edge[m_d_end]) - b_edge)) if np.any(m_d_end) else None
 
     ym_2d = y_orb_d[:, None]
@@ -201,7 +202,7 @@ def extract_derived_metrics(run_dir: Path, name: str):
 
     # Spatially defined regions:
     # - bg_mask: unperturbed interior A ring
-    # - edge_crest_mask: compressed wavy edge crests (tau_dyn >= 0.70 inside edge band)
+    # - edge_crest_mask: compressed wavy edge crests (tau_dyn >= 0.65 inside edge band)
     # - edge_all_mask: all ring material in wavy edge band (tau_dyn >= 0.35, excluding empty gap vacuum)
     mask_2d_y = y_sel[:, None]
     bg_mask         = mask_2d_y & x_bg_band[None, :]

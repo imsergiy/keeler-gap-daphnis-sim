@@ -900,7 +900,7 @@ int main(int argc, char** argv) {
         else if (a == "--pm-nz")      cfg.pm_nz = next_i();
         else if (a == "--sun-eq")     cfg.sun_elev_eq_deg = next_d();
         else if (a == "--ray-spp")    cfg.ray_spp = next_i();
-        else if (a == "--seed")       cfg.seed = (uint64_t)std::atoll(argv[++i]);
+        else if (a == "--seed")       { require_arg(); cfg.seed = (uint64_t)std::atoll(argv[++i]); }
         else if (a == "--shearing-box") { mode_shearing_box = true; sbox_L = next_d(); }
         else {
             fprintf(stderr, "Unknown arg: %s\n", a.c_str());
