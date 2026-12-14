@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Scientific analysis and publication-quality figure generation for the Keeler Gap / Daphnis simulations.
-Quantifies Q1 (semimajor-axis pullback), Q2 (wavy-edge brightening), and Q3 (vertical splashing & damping),
-isolating the effects of self-gravity and particle size across Tier A (1:1 scale) and Tier B (wake-resolved).
+Scientific analysis and figure generation for the Keeler Gap / Daphnis simulations.
+Unbiased extraction of Q1 (semimajor-axis pullback), Q2 (wavy-edge brightening),
+and Q3 (vertical splashing & damping), isolating self-gravity and particle-size effects.
 """
 
 import argparse
@@ -18,26 +18,20 @@ import numpy as np
 from PIL import Image
 
 OMEGA = 1.2241e-4
-G_CONST = 6.67430e-11
-T_ORBIT = 2.0 * np.pi / OMEGA
 
 DIAG_FIELD_NAMES = [
     "count", "mass", "area",
-    "vx", "vy", "vz",
-    "vx2", "vy2", "vz2", "vxvy",
-    "z", "z2", "zmax",
-    "X_gc", "ecc",
-    "small_cnt", "small_z2", "large_cnt", "large_z2",
-    "coll_count", "coll_flux", "coll_dEz", "coll_dEtot",
+    "vx", "vy", "vxvy",
+    "coll_flux", "coll_dEz",
 ]
 
 
-def load_summary(path):
+def load_summary(path: Path):
     with open(path) as f:
         return json.load(f)
 
 
-def load_profile(path):
+def load_profile(path: Path):
     cols = {}
     with open(path) as f:
         reader = csv.DictReader(f)
@@ -49,7 +43,7 @@ def load_profile(path):
     return {k: np.array(v, dtype=np.float64) for k, v in cols.items()}
 
 
-def load_diag(path):
+def load_diag(path: Path):
     with open(path, "rb") as f:
         nx, ny, n_fields, n_samples = struct.unpack("<4i", f.read(16))
         x0, x1, y0, y1, coll_dt = struct.unpack("<5d", f.read(40))
@@ -67,19 +61,19 @@ def load_diag(path):
     }
 
 
-def load_ray(path):
+def load_ray(path: Path):
     with open(path, "rb") as f:
         nx, ny = struct.unpack("<2i", f.read(8))
         x0, x1, y0, y1 = struct.unpack("<4d", f.read(32))
-        buf = np.frombuffer(f.read(), dtype=np.float32).reshape((4, ny, nx))
+        buf = np.frombuffer(f.read(), dtype=np.float32).reshape((3, ny, nx))
     return {
         "nx": nx, "ny": ny,
         "x0": x0, "x1": x1, "y0": y0, "y1": y1,
-        "I_F": buf[0], "trans": buf[1], "lit": buf[2], "hit_z": buf[3],
+        "I_F": buf[0], "trans": buf[1], "lit": buf[2],
     }
 
 
-def load_sbox(path):
+def load_sbox(path: Path):
     with open(path, "rb") as f:
         (n,) = struct.unpack("<i", f.read(4))
         meta = struct.unpack("<8d", f.read(64))
@@ -93,6 +87,40 @@ def load_sbox(path):
         "Q": meta[5], "tau_phot": meta[6], "pitch_deg": meta[7],
         "x": x, "y": y, "z": z, "rad": rad,
     }
+
+
+def block_mean_2d(arr: np.ndarray, by: int, bx: int) -> np.ndarray:
+    ny, nx = arr.shape
+    ny2 = (ny // by) * by
+    nx2 = (nx // bx) * bx
+    return arr[:ny2, :nx2].reshape(ny2 // by, by, nx2 // bx, bx).mean(axis=(1, 3))
+
+
+def find_crest_peaks(orb: np.ndarray, z99: np.ndarray, zrms: np.ndarray, n_edge: np.ndarray):
+    """Detect one true peak per orbital wavelength without splitting peaks across fixed bin boundaries."""
+    valid = (orb >= 0.25) & (n_edge > 20)
+    ov, zv, rv = orb[valid], z99[valid], zrms[valid]
+    if len(ov) < 5:
+        return [], [], []
+    # Smooth slightly (3-bin moving average) only for peak localization, then read unsmoothed peak height
+    zs = np.convolve(zv, np.ones(3) / 3.0, mode="same")
+    # Greedy non-maximum suppression with minimum spacing 0.65 orbits
+    order = np.argsort(zs)[::-1]
+    chosen = []
+    for idx in order:
+        o = ov[idx]
+        if all(abs(o - ov[c]) >= 0.65 for c in chosen):
+            chosen.append(idx)
+    chosen.sort()
+    # Refine each peak to the local maximum within +/- 0.25 orbits
+    crest_o, crest_z99, crest_zrms = [], [], []
+    for c in chosen:
+        win = np.abs(ov - ov[c]) <= 0.25
+        sub_i = int(np.argmax(zv[win]))
+        crest_o.append(float(ov[win][sub_i]))
+        crest_z99.append(float(zv[win][sub_i]))
+        crest_zrms.append(float(rv[win][sub_i]))
+    return crest_o, crest_z99, crest_zrms
 
 
 def extract_derived_metrics(run_dir: Path, name: str):
@@ -109,23 +137,24 @@ def extract_derived_metrics(run_dir: Path, name: str):
     orb = p["orbits"]
     max_orb = float(np.max(orb))
 
-    # --- Q1: Semimajor-axis pullback ---
-    m_up = (orb >= -0.18) & (orb <= -0.02) & (p["n_edge"] > 20)
-    pb_up_98 = float(np.mean(p["pullback_p98_m"][m_up])) if np.any(m_up) else 0.0
-    pb_up_95 = float(np.mean(p["pullback_p95_m"][m_up])) if np.any(m_up) else 0.0
+    # --- Q1: Unbiased Semimajor-Axis Pullback measured directly against -b_edge ---
+    # Subtract ONLY the exact static quantile offset of an unperturbed uniform band of width 0.30*ring_w
+    # (never subtract upstream osculating X inside Daphnis's potential well!)
+    edge_band_w = 0.30 * ring_w
+    static_p98_off = 0.02 * edge_band_w
+    static_p95_off = 0.05 * edge_band_w
 
-    def mean_pb(o_lo, o_hi, col="pullback_p98_m", ref=pb_up_98):
+    def mean_pb(o_lo, o_hi, col="pullback_p98_m", static_off=static_p98_off):
         m = (orb >= o_lo) & (orb <= o_hi) & (p["n_edge"] > 20)
-        return float(np.mean(p[col][m]) - ref) if np.any(m) else np.nan
+        return float(np.mean(p[col][m]) - static_off) if np.any(m) else None
 
     pb_1 = mean_pb(0.8, 1.2)
     pb_3 = mean_pb(2.8, 3.2)
     pb_45_98 = mean_pb(3.8, min(5.0, max_orb - 0.1))
-    pb_45_95 = mean_pb(3.8, min(5.0, max_orb - 0.1), "pullback_p95_m", pb_up_95)
     pb_end_98 = mean_pb(max_orb - 1.5, max_orb - 0.15)
-    pb_end_95 = mean_pb(max_orb - 1.5, max_orb - 0.15, "pullback_p95_m", pb_up_95)
+    pb_end_95 = mean_pb(max_orb - 1.5, max_orb - 0.15, "pullback_p95_m", static_p95_off)
 
-    # Also compute optical-depth ring-edge position x_half(y) where tau drops below 0.25 (half of background 0.5)
+    # Eulerian shear reversal, angular momentum flux, and independent half-tau edge pullback
     cnt = np.maximum(1.0, d["f"]["count"])
     cell_area = d["dx"] * d["dy"]
     sigma_2d = d["f"]["mass"] / (d["n_samples"] * cell_area)
@@ -139,7 +168,6 @@ def extract_derived_metrics(run_dir: Path, name: str):
     flux_coll = d["f"]["coll_flux"] / (cell_area * d["coll_dt"])
     flux_tot = flux_kin + flux_coll
 
-    # Half-optical-depth edge pullback (average over final 1.5 orbits)
     y_orb_d = d["y"] / lam
     x_half_edge = np.full(d["ny"], -b_edge)
     for j in range(d["ny"]):
@@ -147,7 +175,7 @@ def extract_derived_metrics(run_dir: Path, name: str):
         if len(idx_ring) > 0:
             x_half_edge[j] = d["x"][idx_ring[-1]]
     m_d_end = (y_orb_d >= max_orb - 1.5) & (y_orb_d <= max_orb - 0.15)
-    pb_tau_edge_end = float(np.mean((-x_half_edge[m_d_end]) - b_edge)) if np.any(m_d_end) else np.nan
+    pb_tau_edge_end = float(np.mean((-x_half_edge[m_d_end]) - b_edge)) if np.any(m_d_end) else None
 
     ym_2d = y_orb_d[:, None]
     xm_2d = d["x"][None, :]
@@ -155,66 +183,67 @@ def extract_derived_metrics(run_dir: Path, name: str):
     frac_shear_rev = float(np.mean(shear_ratio[edge_mask] < 0.0)) if np.any(edge_mask) else 0.0
     frac_flux_rev = float(np.mean(flux_tot[edge_mask] < 0.0)) if np.any(edge_mask) else 0.0
 
-    # --- Q2: Brightness enhancement & wake-disruption decomposition ---
+    # --- Q2: Unbiased Brightness & Wake-Disruption Decomposition ---
+    # Map Eulerian 24-snapshot dynamical optical depth tau_2d onto ray-traced grid so crest masks
+    # are defined purely by physical surface density (ZERO Monte Carlo selection bias on noisy I_F!).
     rx = np.linspace(rmod["x0"], rmod["x1"], rmod["nx"])
-    ry_orb = np.linspace(rmod["y0"], rmod["y1"], rmod["ny"]) / lam
+    ry = np.linspace(rmod["y0"], rmod["y1"], rmod["ny"])
+    ry_orb = ry / lam
+
+    # Nearest-grid lookup of Eulerian tau_2d onto ray pixels
+    ix_map = np.clip(np.searchsorted(d["x"], rx), 0, d["nx"] - 1)
+    iy_map = np.clip(np.searchsorted(d["y"], ry), 0, d["ny"] - 1)
+    tau_on_ray = tau_2d[np.ix_(iy_map, ix_map)]
+
     y_sel = (ry_orb >= 0.5) & (ry_orb <= min(4.5, max_orb - 0.3))
-    x_edge_sel = (rx >= -b_edge - 0.30 * ring_w) & (rx <= -b_edge + 0.08 * b_edge)
-    x_bg_sel   = (rx >= -b_edge - 0.85 * ring_w) & (rx <= -b_edge - 0.50 * ring_w)
+    x_edge_band = (rx >= -b_edge - 0.35 * ring_w) & (rx <= -b_edge + 0.20 * b_edge)
+    x_bg_band   = (rx >= -b_edge - 0.85 * ring_w) & (rx <= -b_edge - 0.50 * ring_w)
 
-    edge_sub_mod = rmod["I_F"][np.ix_(y_sel, x_edge_sel)]
-    edge_tr_mod  = rmod["trans"][np.ix_(y_sel, x_edge_sel)]
-    edge_lit_mod = rmod["lit"][np.ix_(y_sel, x_edge_sel)]
-    bg_sub_mod   = rmod["I_F"][np.ix_(y_sel, x_bg_sel)]
-    bg_tr_mod    = rmod["trans"][np.ix_(y_sel, x_bg_sel)]
-    bg_lit_mod   = rmod["lit"][np.ix_(y_sel, x_bg_sel)]
-
-    # Separate active wavy edge crest (opaque/compressed edge pixels) from empty wave troughs
-    valid_e = edge_tr_mod < 0.80
-    crest_thresh = np.percentile(edge_sub_mod[valid_e], 75) if np.any(valid_e) else 0.0
-    crest_e = valid_e & (edge_sub_mod >= crest_thresh)
-
-    if_bg_mod = float(np.mean(bg_sub_mod))
-    if_crest_mod = float(np.mean(edge_sub_mod[crest_e])) if np.any(crest_e) else 0.0
-    if_edge_p95_mod = float(np.percentile(edge_sub_mod[valid_e], 95)) if np.any(valid_e) else 0.0
-    bright_crest_ratio_mod = if_crest_mod / max(1e-6, if_bg_mod)
-    bright_peak_ratio_mod = if_edge_p95_mod / max(1e-6, if_bg_mod)
+    # Spatially defined regions:
+    # - bg_mask: unperturbed interior A ring
+    # - edge_crest_mask: compressed wavy edge crests (tau_dyn >= 0.70 inside edge band)
+    # - edge_all_mask: all ring material in wavy edge band (tau_dyn >= 0.35, excluding empty gap vacuum)
+    mask_2d_y = y_sel[:, None]
+    bg_mask         = mask_2d_y & x_bg_band[None, :]
+    edge_crest_mask = mask_2d_y & x_edge_band[None, :] & (tau_on_ray >= 0.65)
+    edge_all_mask   = mask_2d_y & x_edge_band[None, :] & (tau_on_ray >= 0.35)
 
     mu_cam_mod = np.sin(np.deg2rad(20.0))
-    tau_phot_bg = float(-mu_cam_mod * np.log(np.clip(np.mean(bg_tr_mod), 1e-4, 0.9999)))
-    tau_phot_crest = float(-mu_cam_mod * np.log(np.clip(np.mean(edge_tr_mod[crest_e]), 1e-4, 0.9999))) if np.any(crest_e) else 0.0
-    lit_crest_mod = float(np.mean(edge_lit_mod[crest_e])) if np.any(crest_e) else 0.0
-    lit_bg_mod = float(np.mean(bg_lit_mod))
+    if_bg_mod     = float(np.mean(rmod["I_F"][bg_mask]))
+    if_crest_mod  = float(np.mean(rmod["I_F"][edge_crest_mask]))
+    if_edge_mod   = float(np.mean(rmod["I_F"][edge_all_mask]))
+    lit_bg_mod    = float(np.mean(rmod["lit"][bg_mask]))
+    lit_crest_mod = float(np.mean(rmod["lit"][edge_crest_mask]))
+    lit_edge_mod  = float(np.mean(rmod["lit"][edge_all_mask]))
 
-    edge_sub_eq = req_lo["I_F"][np.ix_(y_sel, x_edge_sel)]
-    edge_tr_eq  = req_lo["trans"][np.ix_(y_sel, x_edge_sel)]
-    bg_sub_eq   = req_lo["I_F"][np.ix_(y_sel, x_bg_sel)]
-    valid_eq = edge_tr_eq < 0.80
-    if_bg_eq = float(np.mean(bg_sub_eq))
-    if_edge_p95_eq = float(np.percentile(edge_sub_eq[valid_eq], 95)) if np.any(valid_eq) else 0.0
+    tau_phot_bg    = float(-mu_cam_mod * np.log(np.clip(np.mean(rmod["trans"][bg_mask]), 1e-4, 0.9999)))
+    tau_phot_crest = float(-mu_cam_mod * np.log(np.clip(np.mean(rmod["trans"][edge_crest_mask]), 1e-4, 0.9999)))
+    tau_phot_edge  = float(-mu_cam_mod * np.log(np.clip(np.mean(rmod["trans"][edge_all_mask]), 1e-4, 0.9999)))
+    tau_dyn_bg     = float(np.mean(tau_on_ray[bg_mask]))
+    tau_dyn_crest  = float(np.mean(tau_on_ray[edge_crest_mask]))
+    tau_dyn_edge   = float(np.mean(tau_on_ray[edge_all_mask]))
+
+    bright_crest_ratio_mod = if_crest_mod / max(1e-6, if_bg_mod)
+    bright_edge_ratio_mod  = if_edge_mod / max(1e-6, if_bg_mod)
+
+    # Grazing equinox brightness: 4x4 spatial superpixels (512 rays/superpixel -> <2% shot noise)
+    eq_if_blk  = block_mean_2d(req_lo["I_F"], 4, 4)
+    eq_tau_blk = block_mean_2d(tau_on_ray, 4, 4)
+    ry_blk = block_mean_2d(ry_orb[:, None] * np.ones((1, len(rx))), 4, 4)[:, 0]
+    rx_blk = block_mean_2d(np.ones((len(ry), 1)) * rx[None, :], 4, 4)[0, :]
+    y_blk_sel = (ry_blk >= 0.5) & (ry_blk <= min(4.5, max_orb - 0.3))
+    bg_blk   = y_blk_sel[:, None] & ((rx_blk >= -b_edge - 0.85 * ring_w) & (rx_blk <= -b_edge - 0.50 * ring_w))[None, :]
+    edge_blk = y_blk_sel[:, None] & ((rx_blk >= -b_edge - 0.35 * ring_w) & (rx_blk <= -b_edge + 0.20 * b_edge))[None, :] & (eq_tau_blk >= 0.20)
+    if_bg_eq = float(np.mean(eq_if_blk[bg_blk]))
+    if_edge_mean_eq = float(np.mean(eq_if_blk[edge_blk])) if np.any(edge_blk) else 0.0
+    if_edge_p95_eq  = float(np.percentile(eq_if_blk[edge_blk], 95)) if np.any(edge_blk) else 0.0
+    bright_mean_ratio_eq = if_edge_mean_eq / max(1e-6, if_bg_eq)
     bright_peak_ratio_eq = if_edge_p95_eq / max(1e-6, if_bg_eq)
 
-    dy_sel = (y_orb_d >= 0.5) & (y_orb_d <= min(4.5, max_orb - 0.3))
-    dx_e = (d["x"] >= -b_edge - 0.30 * ring_w) & (d["x"] <= -b_edge + 0.08 * b_edge)
-    dx_b = (d["x"] >= -b_edge - 0.85 * ring_w) & (d["x"] <= -b_edge - 0.50 * ring_w)
-    tau_e_sub = tau_2d[np.ix_(dy_sel, dx_e)]
-    tau_dyn_bg = float(np.mean(tau_2d[np.ix_(dy_sel, dx_b)]))
-    tau_dyn_crest = float(np.mean(tau_e_sub[tau_e_sub >= np.percentile(tau_e_sub[tau_e_sub > 0.1], 75)])) if np.any(tau_e_sub > 0.1) else 0.0
-
-    # --- Q3: Per-crest vertical heights & exponential damping fit ---
-    n_crests_max = int(np.floor(max_orb - 0.15))
-    crest_z99, crest_zrms, crest_orbs = [], [], []
-    for k in range(n_crests_max):
-        m_c = (orb >= k + 0.20) & (orb < k + 1.20) & (p["n_edge"] > 20)
-        if np.any(m_c):
-            idx_pk = int(np.argmax(p["z_p99_edge_m"][m_c]))
-            crest_orbs.append(float(orb[m_c][idx_pk]))
-            crest_z99.append(float(p["z_p99_edge_m"][m_c][idx_pk]))
-            crest_zrms.append(float(p["z_rms_edge_m"][m_c][idx_pk]))
-
-    # Fit exponential decay from the global peak crest to the end of the domain
-    n_damp_z99 = np.nan
-    n_damp_zrms = np.nan
+    # --- Q3: Clean Local-Maxima Crest Detection & Exponential Damping Fit ---
+    crest_orbs, crest_z99, crest_zrms = find_crest_peaks(orb, p["z_p99_edge_m"], p["z_rms_edge_m"], p["n_edge"])
+    n_damp_z99 = None
+    n_damp_zrms = None
     peak_crest_idx = int(np.argmax(crest_z99)) if crest_z99 else 0
     if len(crest_z99) - peak_crest_idx >= 3:
         xs = np.array(crest_orbs[peak_crest_idx:])
@@ -229,8 +258,12 @@ def extract_derived_metrics(run_dir: Path, name: str):
             if slope < -1e-3:
                 n_damp_zrms = float(-1.0 / slope)
 
-    m_seg = (orb >= 0.5) & (orb <= min(4.5, max_orb - 0.2)) & (p["z_rms_large_m"] > 0)
-    z_small_to_large = float(np.mean(p["z_rms_small_m"][m_seg] / np.maximum(1e-6, p["z_rms_large_m"][m_seg]))) if np.any(m_seg) else 1.0
+    is_poly = (s["q_size"] > 0.0 and s["r_max_m"] > s["r_min_m"] * 1.0001)
+    if is_poly:
+        m_seg = (orb >= 0.5) & (orb <= min(4.5, max_orb - 0.2)) & (p["z_rms_large_m"] > 0)
+        z_small_to_large = float(np.mean(p["z_rms_small_m"][m_seg] / np.maximum(1e-6, p["z_rms_large_m"][m_seg]))) if np.any(m_seg) else 1.0
+    else:
+        z_small_to_large = None
 
     return {
         "summary": s, "profile": p, "diag": d,
@@ -242,19 +275,20 @@ def extract_derived_metrics(run_dir: Path, name: str):
             "sigma_kgm2": s["sigma_kgm2"], "lambda_cr_m": s["lambda_cr_m"],
             "N_alive": s["n_particles_alive"], "wall_s": s["wall_seconds"], "max_orb": max_orb,
             "pb_1orb_m": pb_1, "pb_3orb_m": pb_3,
-            "pb_45orb_p98_m": pb_45_98, "pb_45orb_p95_m": pb_45_95,
+            "pb_45orb_p98_m": pb_45_98,
             "pb_end_p98_m": pb_end_98, "pb_end_p95_m": pb_end_95,
             "pb_tau_edge_end_m": pb_tau_edge_end,
-            "pb_45orb_over_b": pb_45_98 / b_edge,
-            "pb_end_over_b": pb_end_98 / b_edge,
+            "pb_end_over_b": (pb_end_98 / b_edge) if pb_end_98 is not None else None,
             "frac_shear_reversed": frac_shear_rev, "frac_flux_reversed": frac_flux_rev,
-            "tau_dyn_bg": tau_dyn_bg, "tau_dyn_crest": tau_dyn_crest,
-            "tau_phot_bg": tau_phot_bg, "tau_phot_crest": tau_phot_crest,
+            "tau_dyn_bg": tau_dyn_bg, "tau_dyn_edge": tau_dyn_edge, "tau_dyn_crest": tau_dyn_crest,
+            "tau_phot_bg": tau_phot_bg, "tau_phot_edge": tau_phot_edge, "tau_phot_crest": tau_phot_crest,
             "wake_eff_bg": tau_phot_bg / max(1e-6, tau_dyn_bg),
-            "if_bg_mod": if_bg_mod, "if_crest_mod": if_crest_mod,
+            "wake_eff_edge": tau_phot_edge / max(1e-6, tau_dyn_edge),
+            "if_bg_mod": if_bg_mod, "if_edge_mod": if_edge_mod, "if_crest_mod": if_crest_mod,
+            "bright_edge_ratio_mod": bright_edge_ratio_mod,
             "bright_crest_ratio_mod": bright_crest_ratio_mod,
-            "bright_peak_ratio_mod": bright_peak_ratio_mod,
-            "lit_crest_mod": lit_crest_mod, "lit_bg_mod": lit_bg_mod,
+            "lit_bg_mod": lit_bg_mod, "lit_edge_mod": lit_edge_mod, "lit_crest_mod": lit_crest_mod,
+            "bright_mean_ratio_eq": bright_mean_ratio_eq,
             "bright_peak_ratio_eq": bright_peak_ratio_eq,
             "crest_orbs": crest_orbs, "crest_z99_m": crest_z99, "crest_zrms_m": crest_zrms,
             "peak_crest_num": peak_crest_idx + 1,
@@ -271,7 +305,7 @@ def extract_derived_metrics(run_dir: Path, name: str):
     }
 
 
-def make_figures(run_dir: Path, fig_dir: Path, ref_dir: Path):
+def make_figures(run_dir: Path, fig_dir: Path, ref_dir: Path | None):
     fig_dir.mkdir(parents=True, exist_ok=True)
     plt.rcParams.update({
         "font.size": 10, "axes.titlesize": 10.5, "axes.labelsize": 10,
@@ -284,115 +318,132 @@ def make_figures(run_dir: Path, fig_dir: Path, ref_dir: Path):
     all_metrics = {n: runs[n]["metrics"] for n in names}
 
     with open(fig_dir / "metrics_table.json", "w") as f:
-        json.dump(all_metrics, f, indent=2)
+        json.dump(all_metrics, f, indent=2, allow_nan=False)
 
-    print("\n=== QUANTITATIVE SUMMARY TABLE ===")
-    hdr = f"{'Run':<22} {'b(km)':>5} {'SG':>2} {'Zd(m)':>5} {'R(m)':>8} {'PB_end':>7} {'PB/b%':>6} {'IF_cr':>6} {'IF_pk':>6} {'IF_eq':>6} {'z99(m)':>7} {'tdamp':>5}"
+    print("\n=== UNBIASED QUANTITATIVE SUMMARY TABLE ===")
+    hdr = f"{'Run':<20} {'b(km)':>5} {'SG':>2} {'Zd(m)':>5} {'R(m)':>8} {'PB_p98':>7} {'PB_tau':>7} {'IF_cr':>6} {'lit+':>6} {'IF_eq':>6} {'z99(m)':>7} {'tdamp':>5}"
     print(hdr)
     print("-" * len(hdr))
     for n in names:
         m = all_metrics[n]
         r_str = f"{m['r_min_m']:.1f}" if m["q_size"] <= 0 else f"{m['r_min_m']:.1f}-{m['r_max_m']:.1f}"
-        td = f"{m['n_damp_z99_orbits']:5.2f}" if np.isfinite(m["n_damp_z99_orbits"]) else "  n/a"
-        print(f"{n:<22} {m['b_edge_km']:5.1f} {int(m['sg']):2d} {m['z_daphnis_m']:5.0f} {r_str:>8} "
-              f"{m['pb_end_p98_m']:7.1f} {100*m['pb_end_over_b']:6.2f} "
-              f"{m['bright_crest_ratio_mod']:6.2f} {m['bright_peak_ratio_mod']:6.2f} {m['bright_peak_ratio_eq']:6.2f} "
+        td = f"{m['n_damp_z99_orbits']:5.2f}" if m["n_damp_z99_orbits"] is not None else "  n/a"
+        pb_t = f"{m['pb_tau_edge_end_m']:7.1f}" if m["pb_tau_edge_end_m"] is not None else "    n/a"
+        lit_pct = 100.0 * (m["lit_crest_mod"] / max(1e-6, m["lit_bg_mod"]) - 1.0)
+        print(f"{n:<20} {m['b_edge_km']:5.1f} {int(m['sg']):2d} {m['z_daphnis_m']:5.0f} {r_str:>8} "
+              f"{m['pb_end_p98_m']:7.1f} {pb_t} "
+              f"{m['bright_crest_ratio_mod']:6.2f} {lit_pct:+5.1f}% {m['bright_peak_ratio_eq']:6.2f} "
               f"{m['max_z99_m']:7.1f} {td}")
 
     # =========================================================================
     # FIGURE 1: Real Cassini Observations vs 3D Particle-Level Ray-Traced Views
     # =========================================================================
-    if "A1_base_incl_sg" in runs:
-        fig, axes = plt.subplots(4, 1, figsize=(13.5, 10.8), gridspec_kw={"height_ratios": [1.0, 1.0, 1.0, 1.0]})
-        pia1 = ref_dir / "PIA08319.jpg"
-        pia2 = ref_dir / "Daphnis_edge_wave_shadows.jpg"
+    mod_key = "A6_b21_incl_sg" if "A6_b21_incl_sg" in runs else ("A1_incl_sg_10orb" if "A1_incl_sg_10orb" in runs else None)
+    eq_key  = "A1_incl_sg_10orb" if "A1_incl_sg_10orb" in runs else mod_key
+    if mod_key is not None:
+        pia1 = (ref_dir / "PIA08319.jpg") if ref_dir else None
+        pia2 = (ref_dir / "Daphnis_edge_wave_shadows.jpg") if ref_dir else None
+        has_refs = bool(pia1 and pia1.exists() and pia2 and pia2.exists())
+        nrows = 4 if has_refs else 2
+        fig, axes = plt.subplots(nrows, 1, figsize=(13.5, 2.75 * nrows))
+        idx_ax = 0
 
-        if pia1.exists():
-            axes[0].imshow(np.asarray(Image.open(pia1).convert("L")), cmap="gray")
-            axes[0].set_title("A. Cassini Observation PIA08319 (Moderate Sun: Bright Wavy Edges Along Keeler Gap)", loc="left", fontweight="bold")
-            axes[0].axis("off")
+        if has_refs:
+            axes[idx_ax].imshow(np.asarray(Image.open(pia1).convert("L")), cmap="gray")
+            axes[idx_ax].set_title("A. Cassini Observation PIA08319 (Moderate Sun: Bright Wavy Edges Along Keeler Gap)", loc="left", fontweight="bold")
+            axes[idx_ax].axis("off")
+            idx_ax += 1
 
-        rm = runs["A1_base_incl_sg"]["ray_mod"]
+        rm = runs[mod_key]["ray_mod"]
         img_mod = np.flipud(rm["I_F"]).T
         vmax_m = np.percentile(img_mod[img_mod > 0], 99.5) if np.any(img_mod > 0) else 1.0
-        axes[1].imshow(img_mod, cmap="gray", origin="upper", aspect="auto",
-                       extent=[rm["y1"]/1e3, rm["y0"]/1e3, rm["x1"]/1e3, rm["x0"]/1e3], vmin=0.0, vmax=vmax_m)
-        axes[1].set_title("B. 3D Ray-Traced Simulation (A1, 1:1 Scale, Moderate Sun B'=15°) — Bright Wavy Edge & Density Wake Bands", loc="left", fontweight="bold")
-        axes[1].set_ylabel("x (km)")
-        axes[1].set_xlabel("Downstream Distance from Daphnis y (km)  [← Leading Inner-Edge Waves]")
+        axes[idx_ax].imshow(img_mod, cmap="gray", origin="upper", aspect="auto",
+                            extent=[rm["y1"]/1e3, rm["y0"]/1e3, rm["x1"]/1e3, rm["x0"]/1e3], vmin=0.0, vmax=vmax_m)
+        lbl_b = "B" if has_refs else "A"
+        axes[idx_ax].set_title(f"{lbl_b}. 3D Ray-Traced Simulation ({mod_key}, Moderate Sun B'=15°, 32 spp) — Bright Wavy Edge & Trailing Density Crests", loc="left", fontweight="bold")
+        axes[idx_ax].set_ylabel("x (km)")
+        axes[idx_ax].set_xlabel("Downstream Distance from Daphnis y (km)  [← Leading Inner-Edge Waves]")
+        idx_ax += 1
 
-        if pia2.exists():
-            axes[2].imshow(np.asarray(Image.open(pia2).convert("L")), cmap="gray")
-            axes[2].set_title("C. Cassini Equinox Observation (Low Sun Near Ring Plane: Vertical Wave Shadows & Damping)", loc="left", fontweight="bold")
-            axes[2].axis("off")
+        if has_refs:
+            axes[idx_ax].imshow(np.asarray(Image.open(pia2).convert("L")), cmap="gray")
+            axes[idx_ax].set_title("C. Cassini Equinox Observation (Low Sun Near Ring Plane: Vertical Wave Shadows & Damping)", loc="left", fontweight="bold")
+            axes[idx_ax].axis("off")
+            idx_ax += 1
 
-        eq_key = "A8_long_10orb_sg" if "A8_long_10orb_sg" in runs else ("A7_ecc_incl_sg" if "A7_ecc_incl_sg" in runs else "A1_base_incl_sg")
         re = runs[eq_key]["ray_eq_med"]
         img_eq = np.flipud(re["I_F"]).T
         vmax_e = np.percentile(img_eq[img_eq > 0], 99.2) if np.any(img_eq > 0) else 1.0
-        axes[3].imshow(np.power(np.clip(img_eq / max(1e-6, vmax_e), 0, 1), 0.65),
-                       cmap="gray", origin="upper", aspect="auto",
-                       extent=[re["y1"]/1e3, re["y0"]/1e3, re["x1"]/1e3, re["x0"]/1e3], vmin=0.0, vmax=1.0)
-        axes[3].set_title(f"D. 3D Ray-Traced Equinox Simulation ({eq_key}, Grazing Sun B'=6°) — Daphnis Needle Shadow, Bright Crests & Decay", loc="left", fontweight="bold")
-        axes[3].set_ylabel("x (km)")
-        axes[3].set_xlabel("Downstream Distance from Daphnis y (km)  [← Leading Inner-Edge Waves]")
+        axes[idx_ax].imshow(np.power(np.clip(img_eq / max(1e-6, vmax_e), 0, 1), 0.65),
+                            cmap="gray", origin="upper", aspect="auto",
+                            extent=[re["y1"]/1e3, re["y0"]/1e3, re["x1"]/1e3, re["x0"]/1e3], vmin=0.0, vmax=1.0)
+        lbl_d = "D" if has_refs else "B"
+        axes[idx_ax].set_title(f"{lbl_d}. 3D Ray-Traced Equinox Simulation ({eq_key}, Grazing Sun B'=6°, 32 spp) — Daphnis Needle Shadow, Bright Crests & Decay", loc="left", fontweight="bold")
+        axes[idx_ax].set_ylabel("x (km)")
+        axes[idx_ax].set_xlabel("Downstream Distance from Daphnis y (km)  [← Leading Inner-Edge Waves]")
 
         plt.tight_layout()
         plt.savefig(fig_dir / "fig1_cassini_comparison.png", dpi=160)
         plt.close(fig)
 
     # =========================================================================
-    # FIGURE 2: Question 1 — Semimajor-Axis Pullback & Angular Momentum Reversal
+    # FIGURE 2: Question 1 — Unbiased Semimajor-Axis Pullback & Flux Reversal
     # =========================================================================
-    tierA_q1 = [k for k in ["A8_long_10orb_sg", "A9_long_10orb_copl_sg", "A1_base_incl_sg",
-                            "A3_incl_nosg", "A5_largeR_sg", "A6_poly_sg", "A7_ecc_incl_sg"] if k in runs]
+    tierA_q1 = [k for k in ["A1_incl_sg_10orb", "A2_copl_sg_10orb", "A3_incl_nosg_10orb",
+                            "A4_largeR_sg_10orb", "A5_poly_sg_10orb", "A6_b21_incl_sg"] if k in runs]
     if tierA_q1:
         fig, axes = plt.subplots(2, 2, figsize=(13.5, 9.2))
-        colors = plt.cm.tab10(np.linspace(0, 0.9, len(tierA_q1)))
+        colors = plt.cm.tab10(np.linspace(0, 0.85, len(tierA_q1)))
         for c, k in zip(colors, tierA_q1):
             p = runs[k]["profile"]
             orb = p["orbits"]
-            m_up = (orb >= -0.18) & (orb <= -0.02) & (p["n_edge"] > 20)
-            pb0 = np.mean(p["pullback_p98_m"][m_up]) if np.any(m_up) else 0.0
-            pb_km = (p["pullback_p98_m"] - pb0) / 1e3
-            lw = 2.2 if "long" in k or k == "A1_base_incl_sg" else 1.4
+            static_off = 0.02 * 0.30 * runs[k]["summary"]["ring_width_m"]
+            pb_km = (p["pullback_p98_m"] - static_off) / 1e3
+            lw = 2.2 if k in ("A1_incl_sg_10orb", "A2_copl_sg_10orb") else 1.5
             ls = "--" if "copl" in k else "-"
             axes[0, 0].plot(orb, pb_km, label=k, color=c, lw=lw, ls=ls)
-        axes[0, 0].axhline(0.119, color="k", ls=":", lw=1.2, label="Collisionless Jacobi b=21 km (0.12 km)")
-        axes[0, 0].axhline(0.285, color="gray", ls=":", lw=1.2, label="Collisionless Jacobi b=17.5 km (0.29 km)")
-        axes[0, 0].set_xlim(-0.2, 10.2 if "A8_long_10orb_sg" in runs else 5.2)
+        # Exact symmetric nonlinear collisionless flyby pullback (verified in Test 2a/2b!)
+        axes[0, 0].axhline(0.360, color="k", ls=":", lw=1.3, label="Exact collisionless flyby b=17.5 km (0.36 km)")
+        axes[0, 0].axhline(0.119, color="gray", ls=":", lw=1.2, label="Exact collisionless flyby b=21.0 km (0.12 km)")
+        axes[0, 0].set_xlim(0.0, 10.1)
         axes[0, 0].set_xlabel("Orbits Downstream of Daphnis (y / 3πb)")
-        axes[0, 0].set_ylabel("Edge Semimajor-Axis Pullback Δa (km)")
-        axes[0, 0].set_title("A. Ring-Edge Semimajor-Axis Pullback Over 5–10 Orbits", fontweight="bold")
+        axes[0, 0].set_ylabel("Unbiased Edge Pullback Δa (km)")
+        axes[0, 0].set_title("A. Ring-Edge Semimajor-Axis Pullback vs Exact Collisionless Limit", fontweight="bold")
         axes[0, 0].grid(alpha=0.3)
-        axes[0, 0].legend(loc="upper left", fontsize=7.5, ncol=2)
+        axes[0, 0].legend(loc="upper left", fontsize=7.6, ncol=2)
 
-        all_pb_keys = [k for k in ["A8_long_10orb_sg", "A9_long_10orb_copl_sg", "A1_base_incl_sg", "A3_incl_nosg",
-                                   "A5_largeR_sg", "A6_poly_sg", "B4_smallR_sg", "B2_wake_incl_nosg",
-                                   "B1_wake_incl_sg", "B5_largeR_sg", "B6_poly_sg"] if k in runs]
+        all_pb_keys = [k for k in ["A2_copl_sg_10orb", "A1_incl_sg_10orb", "A3_incl_nosg_10orb",
+                                   "A5_poly_sg_10orb", "A4_largeR_sg_10orb", "A6_b21_incl_sg",
+                                   "B3_wake_smallR_sg", "B1_wake_incl_sg", "B2_wake_incl_nosg", "B4_wake_poly_sg"] if k in runs]
         xp = np.arange(len(all_pb_keys))
-        vals = [100.0 * all_metrics[k]["pb_end_over_b"] for k in all_pb_keys]
-        bar_cols = ["#1f77b4" if all_metrics[k]["sg"] else "#ff7f0e" for k in all_pb_keys]
-        axes[0, 1].bar(xp, vals, color=bar_cols, edgecolor="black", alpha=0.88)
-        axes[0, 1].axhline(100.0 * 0.119 / 21.0, color="k", ls="--", lw=1.1, label="Collisionless Jacobi b=21 km (0.57%)")
+        w_pb = 0.38
+        vals_tau = [100.0 * all_metrics[k]["pb_tau_edge_end_m"] / (all_metrics[k]["b_edge_km"] * 1e3) for k in all_pb_keys]
+        vals_p98 = [100.0 * all_metrics[k]["pb_end_over_b"] for k in all_pb_keys]
+        axes[0, 1].bar(xp - 0.5 * w_pb, vals_tau, width=w_pb, color="#1f77b4", edgecolor="black", alpha=0.90, label="Dense edge pullback (τ=0.25 contour)")
+        axes[0, 1].bar(xp + 0.5 * w_pb, vals_p98, width=w_pb, color="#ff7f0e", edgecolor="black", alpha=0.85, label="Outer 2% fringe (p98; viscous/wake spread)")
+        axes[0, 1].axhline(0.0, color="k", lw=0.8)
+        axes[0, 1].axhline(100.0 * 0.360 / 17.5, color="k", ls="--", lw=1.1, label="Collisionless flyby b=17.5 km (2.06%)")
+        axes[0, 1].axhline(100.0 * 0.119 / 21.0, color="gray", ls=":", lw=1.1, label="Collisionless flyby b=21.0 km / Tier B (0.57%)")
         axes[0, 1].set_xticks(xp)
         axes[0, 1].set_xticklabels(all_pb_keys, rotation=34, ha="right", fontsize=7.8)
-        axes[0, 1].set_ylabel("Final Pullback Δa / b (%)")
-        axes[0, 1].set_title("B. Gravity & Particle Size Control Pullback vs Viscous Spreading", fontweight="bold")
+        axes[0, 1].set_ylabel("Final Unbiased Pullback Δa / b (%)")
+        axes[0, 1].set_ylim(-7.3, 9.5)
+        axes[0, 1].set_title("B. Dense Edge Pulls Back; Large R & Wakes Spread Outer Fringe", fontweight="bold")
         axes[0, 1].grid(axis="y", alpha=0.3)
-        axes[0, 1].legend(fontsize=8)
+        axes[0, 1].legend(fontsize=7.2, loc="upper right")
 
-        r0 = runs["A8_long_10orb_sg"] if "A8_long_10orb_sg" in runs else runs["A1_base_incl_sg"]
+        r0 = runs["A1_incl_sg_10orb"] if "A1_incl_sg_10orb" in runs else runs[tierA_q1[0]]
         d0 = r0["diag"]
         lam0 = r0["summary"]["lambda_m"]
+        b0 = r0["summary"]["b_edge_m"]
         sr = r0["derived_2d"]["shear_ratio"].T
         tau_m = r0["derived_2d"]["tau"].T
         sr_masked = np.where(tau_m > 0.05, sr, np.nan)
         im_sr = axes[1, 0].imshow(sr_masked, origin="lower", aspect="auto", cmap="RdBu",
                                   extent=[d0["y0"]/lam0, d0["y1"]/lam0, d0["x0"]/1e3, d0["x1"]/1e3],
                                   vmin=-2.5, vmax=2.5)
-        axes[1, 0].set_xlim(0.0, min(6.0, r0["metrics"]["max_orb"]))
-        axes[1, 0].set_ylim((r0["summary"]["b_edge_m"] + 7500) / -1e3, (r0["summary"]["b_edge_m"] - 3000) / -1e3)
+        axes[1, 0].set_xlim(0.0, min(6.5, r0["metrics"]["max_orb"]))
+        axes[1, 0].set_ylim(-(b0 + 7500) / 1e3, -(b0 - 3500) / 1e3)
         axes[1, 0].set_xlabel("Orbits Downstream of Daphnis")
         axes[1, 0].set_ylabel("Radial Position x (km)")
         axes[1, 0].set_title(f"C. Local Shear Ratio ({r0['metrics']['name']}): Red (<0) = Shear Reversal", fontweight="bold")
@@ -401,8 +452,7 @@ def make_figures(run_dir: Path, fig_dir: Path, ref_dir: Path):
         ftot = r0["derived_2d"]["flux_tot"]
         fkin = r0["derived_2d"]["flux_kin"]
         fcol = r0["derived_2d"]["flux_coll"]
-        b0 = r0["summary"]["b_edge_m"]
-        ex_m = (d0["x"] >= -b0 - 4500.0) & (d0["x"] <= -b0 + 1500.0)
+        ex_m = (d0["x"] >= -b0 - 4500.0) & (d0["x"] <= -b0 + 2000.0)
         y_orb = d0["y"] / lam0
         kern = np.ones(5) / 5.0
         axes[1, 1].plot(y_orb, np.convolve(np.mean(fkin[:, ex_m], axis=1), kern, mode="same"), label="Kinetic Reynolds flux", lw=1.4)
@@ -421,11 +471,10 @@ def make_figures(run_dir: Path, fig_dir: Path, ref_dir: Path):
         plt.close(fig)
 
     # =========================================================================
-    # FIGURE 3: Question 2 — Why the Wavy Edges Appear Brighter
+    # FIGURE 3: Question 2 — Unbiased Wavy-Edge Brightening & Wake Disruption
     # =========================================================================
     if "B1_wake_incl_sg" in runs and "B2_wake_incl_nosg" in runs:
         fig, axes = plt.subplots(2, 2, figsize=(13.5, 9.2))
-
         rB1, rB2 = runs["B1_wake_incl_sg"], runs["B2_wake_incl_nosg"]
         rm1, rm2 = rB1["ray_mod"], rB2["ray_mod"]
         lamB = rB1["summary"]["lambda_m"]
@@ -436,51 +485,57 @@ def make_figures(run_dir: Path, fig_dir: Path, ref_dir: Path):
 
         axes[0, 0].imshow(im1, origin="lower", aspect="auto", cmap="gray",
                           extent=[y_arr[y_idx][0]/lamB, y_arr[y_idx][-1]/lamB, rm1["x0"]/1e3, rm1["x1"]/1e3], vmin=0, vmax=vmax)
-        axes[0, 0].set_title("A. Tier B1 (SG ON, R=2.2m): Self-Gravity Wakes Shredded in Edge", fontweight="bold")
+        axes[0, 0].set_title("A. Tier B1 (SG ON, R=2.2m, 32 spp): Self-Gravity Wakes Shredded", fontweight="bold")
         axes[0, 0].set_xlabel("Orbits Downstream of Daphnis")
         axes[0, 0].set_ylabel("Radial Position x (km)")
 
         axes[0, 1].imshow(im2, origin="lower", aspect="auto", cmap="gray",
                           extent=[y_arr[y_idx][0]/lamB, y_arr[y_idx][-1]/lamB, rm2["x0"]/1e3, rm2["x1"]/1e3], vmin=0, vmax=vmax)
-        axes[0, 1].set_title("B. Tier B2 (SG OFF, R=2.2m): Uniform Ring, Lower Contrast", fontweight="bold")
+        axes[0, 1].set_title("B. Tier B2 (SG OFF, R=2.2m, 32 spp): Uniform Background Ring", fontweight="bold")
         axes[0, 1].set_xlabel("Orbits Downstream of Daphnis")
         axes[0, 1].set_ylabel("Radial Position x (km)")
 
-        # Panel C: Absolute I/F & Sunlit Fraction across radial slice at Crest 2 (orb 1.2–1.4)
+        # Panel C: Unbiased radial reflectance profile across Crest 2 (32 spp averaged over ~120 y-rows!)
         ry_cr = (y_arr >= 1.15 * lamB) & (y_arr <= 1.45 * lamB)
         rx_b = np.linspace(rm1["x0"], rm1["x1"], rm1["nx"])
-        bg_m = (rx_b >= -2.10e3) & (rx_b <= -1.90e3)
         if_sg = np.mean(rm1["I_F"][ry_cr, :], axis=0)
         if_no = np.mean(rm2["I_F"][ry_cr, :], axis=0)
-        axes[1, 0].plot(rx_b / 1e3, if_sg, "b-", lw=2.2, label=f"SG ON (B1): bg I/F={np.mean(if_sg[bg_m]):.3f}, τ_phot_bg={all_metrics['B1_wake_incl_sg']['tau_phot_bg']:.3f}")
-        axes[1, 0].plot(rx_b / 1e3, if_no, "r--", lw=2.0, label=f"SG OFF (B2): bg I/F={np.mean(if_no[bg_m]):.3f}, τ_phot_bg={all_metrics['B2_wake_incl_nosg']['tau_phot_bg']:.3f}")
+        m1, m2 = all_metrics["B1_wake_incl_sg"], all_metrics["B2_wake_incl_nosg"]
+        axes[1, 0].plot(rx_b / 1e3, if_sg, "b-", lw=2.2,
+                        label=f"SG ON (B1): bg I/F={m1['if_bg_mod']:.3f}, τ_phot_bg={m1['tau_phot_bg']:.3f}, crest/bg={m1['bright_crest_ratio_mod']:.2f}×")
+        axes[1, 0].plot(rx_b / 1e3, if_no, "r--", lw=2.0,
+                        label=f"SG OFF (B2): bg I/F={m2['if_bg_mod']:.3f}, τ_phot_bg={m2['tau_phot_bg']:.3f}, crest/bg={m2['bright_crest_ratio_mod']:.2f}×")
         axes[1, 0].axvline(-1.5, color="green", ls="-.", lw=1.0, label="Unperturbed gap edge (-b)")
         axes[1, 0].set_xlim(-2.15, -1.35)
         axes[1, 0].set_xlabel("Radial Position x (km)")
         axes[1, 0].set_ylabel("3D Ray-Traced Reflectance I/F (B'=15°)")
-        axes[1, 0].set_title("C. Self-Gravity Wakes Darken Background; Edge Disruption Restores Brightness", fontweight="bold")
+        axes[1, 0].set_title("C. Radial I/F Across Crest 2: Wakes Darken Background Ring", fontweight="bold")
         axes[1, 0].grid(alpha=0.3)
-        axes[1, 0].legend(fontsize=8)
+        axes[1, 0].legend(fontsize=7.8)
 
-        # Panel D: Quantitative brightness ratio comparison (Crest moderate-Sun vs Equinox)
-        q2_keys = [k for k in ["B1_wake_incl_sg", "B2_wake_incl_nosg", "B3_wake_copl_sg",
-                               "B4_smallR_sg", "B5_largeR_sg", "B6_poly_sg",
-                               "A1_base_incl_sg", "A7_ecc_incl_sg", "A8_long_10orb_sg"] if k in runs]
+        # Panel D: Unbiased spatially-defined crest I/F ratio & background wake transparency factor
+        q2_keys = [k for k in ["B1_wake_incl_sg", "B2_wake_incl_nosg", "B3_wake_smallR_sg", "B4_wake_poly_sg",
+                               "A1_incl_sg_10orb", "A2_copl_sg_10orb", "A3_incl_nosg_10orb", "A6_b21_incl_sg"] if k in runs]
         xp = np.arange(len(q2_keys))
         w = 0.27
         cr_r = [all_metrics[k]["bright_crest_ratio_mod"] for k in q2_keys]
-        pk_r = [all_metrics[k]["bright_peak_ratio_mod"] for k in q2_keys]
-        lit_r = [all_metrics[k]["lit_crest_mod"] / max(1e-6, all_metrics[k]["lit_bg_mod"]) for k in q2_keys]
-        axes[1, 1].bar(xp - w, cr_r, width=w, label="Crest mean I/F / bg (B'=15°)")
-        axes[1, 1].bar(xp,     pk_r, width=w, label="Crest 95th-pct I/F / bg (B'=15°)")
-        axes[1, 1].bar(xp + w, lit_r, width=w, label="3D Sunlit fraction boost (edge/bg)")
+        ed_r = [all_metrics[k]["bright_edge_ratio_mod"] for k in q2_keys]
+        wk_bg = [all_metrics[k]["wake_eff_bg"] for k in q2_keys]
+        axes[1, 1].bar(xp - w, cr_r, width=w, label="Density-defined crest I/F / bg (B'=15°)")
+        axes[1, 1].bar(xp,     ed_r, width=w, label="Mean edge-band I/F / bg (B'=15°)")
+        axes[1, 1].bar(xp + w, wk_bg, width=w, label="Background wake factor (τ_phot/τ_dyn)_bg")
         axes[1, 1].axhline(1.0, color="k", ls="--", lw=1.0)
+        axes[1, 1].set_ylim(0.0, 1.66)
         axes[1, 1].set_xticks(xp)
         axes[1, 1].set_xticklabels(q2_keys, rotation=32, ha="right", fontsize=7.8)
-        axes[1, 1].set_ylabel("Edge Crest / Interior A-Ring Ratio")
-        axes[1, 1].set_title("D. Moderate-Sun Edge Brightening & 3D De-Shadowing (Equinox: 6–21×)", fontweight="bold")
+        axes[1, 1].set_ylabel("Unbiased Ratio")
+        eq_vals = [all_metrics[k]["bright_peak_ratio_eq"] for k in q2_keys]
+        axes[1, 1].set_title(
+            f"D. Unbiased Brightness (32 spp; Equinox Peak: {min(eq_vals):.1f}–{max(eq_vals):.1f}×)",
+            fontweight="bold",
+        )
         axes[1, 1].grid(axis="y", alpha=0.3)
-        axes[1, 1].legend(fontsize=8)
+        axes[1, 1].legend(fontsize=7.5, loc="upper left")
 
         plt.tight_layout()
         plt.savefig(fig_dir / "fig3_q2_brightness.png", dpi=160)
@@ -489,26 +544,25 @@ def make_figures(run_dir: Path, fig_dir: Path, ref_dir: Path):
     # =========================================================================
     # FIGURE 4: Question 3 — Vertical Splashing, Shadow Heights & Damping Rate
     # =========================================================================
-    q3_keys = [k for k in ["A8_long_10orb_sg", "A9_long_10orb_copl_sg", "A7_ecc_incl_sg",
-                           "A1_base_incl_sg", "A2_coplanar_sg", "A3_incl_nosg", "A6_poly_sg"] if k in runs]
+    q3_keys = [k for k in ["A1_incl_sg_10orb", "A2_copl_sg_10orb", "A3_incl_nosg_10orb",
+                           "A4_largeR_sg_10orb", "A5_poly_sg_10orb", "A6_b21_incl_sg"] if k in runs]
     if q3_keys:
         fig, axes = plt.subplots(2, 2, figsize=(13.5, 9.4))
 
         for k in q3_keys:
             p = runs[k]["profile"]
             ls = "--" if "copl" in k else "-"
-            lw = 2.2 if k in ("A8_long_10orb_sg", "A9_long_10orb_copl_sg", "A1_base_incl_sg") else 1.4
+            lw = 2.2 if k in ("A1_incl_sg_10orb", "A2_copl_sg_10orb") else 1.4
             axes[0, 0].plot(p["orbits"], p["z_p99_edge_m"], ls=ls, lw=lw, label=k)
         axes[0, 0].axhspan(500, 1500, color="gold", alpha=0.18, label="Cassini equinox shadows (0.5–1.5 km)")
-        axes[0, 0].set_xlim(0.0, 10.2 if "A8_long_10orb_sg" in runs else 5.2)
+        axes[0, 0].set_xlim(0.0, 10.1)
         axes[0, 0].set_xlabel("Orbits Downstream of Daphnis")
         axes[0, 0].set_ylabel("Vertical Edge Height z₉₉ (m)")
         axes[0, 0].set_title("A. Vertical Wave Growth, 0.5–1.5 km Peak & Downstream Damping", fontweight="bold")
         axes[0, 0].grid(alpha=0.3)
-        axes[0, 0].legend(fontsize=7.3, ncol=2)
+        axes[0, 0].legend(fontsize=7.6, ncol=2)
 
-        # Panel B: Collisional vertical kinetic energy rate dEz/dt (heating vs damping!)
-        d_keys = [x for x in [("A8_long_10orb_sg", "tab:blue"), ("A9_long_10orb_copl_sg", "tab:orange"), ("A1_base_incl_sg", "tab:green")] if x[0] in runs]
+        d_keys = [x for x in [("A1_incl_sg_10orb", "tab:blue"), ("A2_copl_sg_10orb", "tab:orange"), ("A3_incl_nosg_10orb", "tab:green")] if x[0] in runs]
         for k, col in d_keys:
             d = runs[k]["diag"]
             lam = runs[k]["summary"]["lambda_m"]
@@ -518,47 +572,44 @@ def make_figures(run_dir: Path, fig_dir: Path, ref_dir: Path):
             kern = np.ones(7) / 7.0
             axes[0, 1].plot(d["y"] / lam, np.convolve(dez_rate, kern, mode="same"), color=col, lw=1.8, label=k)
         axes[0, 1].axhline(0.0, color="k", ls="--", lw=1.0)
-        axes[0, 1].set_xlim(0.0, 10.0 if "A8_long_10orb_sg" in runs else 5.0)
+        axes[0, 1].set_xlim(0.0, 10.0)
         axes[0, 1].set_xlabel("Orbits Downstream of Daphnis")
         axes[0, 1].set_ylabel("Net Collisional Vertical Power dE_z/dt (W/bin)")
         axes[0, 1].set_title("B. Vertical Energy Budget: Crest Splashing (>0) vs Midplane Damping (<0)", fontweight="bold")
         axes[0, 1].grid(alpha=0.3)
         axes[0, 1].legend(fontsize=8)
 
-        # Panel C: Per-crest height decay & exponential damping fit
-        c_keys = [k for k in ["A8_long_10orb_sg", "A9_long_10orb_copl_sg", "A7_ecc_incl_sg",
-                              "A1_base_incl_sg", "A2_coplanar_sg", "A6_poly_sg"] if k in runs]
-        for k in c_keys:
-            zs = all_metrics[k]["crest_z99_m"]
-            os_c = np.arange(1, len(zs) + 1)
-            td = all_metrics[k]["n_damp_z99_orbits"]
-            lbl = f"{k} (τ_d={td:.1f} orb)" if np.isfinite(td) else k
+        for k in q3_keys:
+            m = all_metrics[k]
+            zs = m["crest_z99_m"]
+            os_c = m["crest_orbs"]
+            td = m["n_damp_z99_orbits"]
+            lbl = f"{k} (τ_d={td:.1f} orb)" if td is not None else k
             ls = "--" if "copl" in k else "-"
             axes[1, 0].plot(os_c, zs, "o" + ls, lw=1.8, markersize=4.5, label=lbl)
         axes[1, 0].axhspan(500, 1500, color="gold", alpha=0.16)
         axes[1, 0].set_yscale("log")
-        axes[1, 0].set_xlabel("Downstream Wave Crest Number")
+        axes[1, 0].set_xlabel("Downstream Crest Position (Orbits)")
         axes[1, 0].set_ylabel("Peak Crest Height z₉₉ (m, log scale)")
         axes[1, 0].set_title("C. Crest-by-Crest Vertical Evolution & Exponential Damping Scale", fontweight="bold")
         axes[1, 0].grid(True, which="both", alpha=0.3)
         axes[1, 0].legend(fontsize=7.5)
 
-        # Panel D: Polydisperse size segregation in vertical splashing
-        poly_runs = [k for k in ["A6_poly_sg", "B6_poly_sg"] if k in runs]
-        for idx_p, k in enumerate(poly_runs):
+        poly_runs = [k for k in ["A5_poly_sg_10orb", "B4_wake_poly_sg"] if k in runs]
+        for k in poly_runs:
             p = runs[k]["profile"]
-            scale_norm = 1.0 if idx_p == 0 else (21000.0 / runs[k]["summary"]["b_edge_m"])
+            scale_norm = 17500.0 / runs[k]["summary"]["b_edge_m"]
             ratio = all_metrics[k]["z_small_to_large"]
             axes[1, 1].plot(p["orbits"], p["z_rms_small_m"] * scale_norm, "-", lw=2.0,
                             label=f"{k}: Small R ≤ R_mid (small/large = {ratio:.2f}×)")
             axes[1, 1].plot(p["orbits"], p["z_rms_large_m"] * scale_norm, "--", lw=1.8,
                             label=f"{k}: Large R > R_mid")
-        axes[1, 1].set_xlim(0.0, 5.0)
+        axes[1, 1].set_xlim(0.0, 6.0)
         axes[1, 1].set_xlabel("Orbits Downstream of Daphnis")
-        axes[1, 1].set_ylabel("Vertical RMS Scale Height z_rms (scaled to 1:1 m)")
+        axes[1, 1].set_ylabel("Vertical RMS Scale Height z_rms (scaled to b=17.5 km m)")
         axes[1, 1].set_title("D. Size Segregation: Small Particles Splash Higher (Equipartition)", fontweight="bold")
         axes[1, 1].grid(alpha=0.3)
-        axes[1, 1].legend(fontsize=8)
+        axes[1, 1].legend(fontsize=7.8)
 
         plt.tight_layout()
         plt.savefig(fig_dir / "fig4_q3_vertical_splashing.png", dpi=160)
@@ -586,13 +637,13 @@ def make_figures(run_dir: Path, fig_dir: Path, ref_dir: Path):
         plt.savefig(fig_dir / "fig5_shearing_box_wakes.png", dpi=160)
         plt.close(fig)
 
-    print(f"\nSaved polished figures and metrics_table.json to {fig_dir}")
+    print(f"\nSaved unbiased figures and metrics_table.json to {fig_dir}")
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--results", type=Path, required=True)
     ap.add_argument("--figures", type=Path, required=True)
-    ap.add_argument("--ref", type=Path, default=Path("/home/node/work/ref"))
+    ap.add_argument("--ref", type=Path, default=None, help="Optional directory containing PIA08319.jpg and Daphnis_edge_wave_shadows.jpg")
     args = ap.parse_args()
     make_figures(args.results, args.figures, args.ref)

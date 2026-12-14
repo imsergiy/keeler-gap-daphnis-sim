@@ -85,7 +85,8 @@ struct PPPMGravity {
         double cell_hx, double cell_hy, double cell_hz,
         double split_sigma, double sr_rcut,
         bool is_periodic_xy,
-        double bg_sigma_mass, double bg_ring_xmin, double bg_ring_xmax)
+        double bg_sigma_mass, double bg_ring_xmin, double bg_ring_xmax,
+        double bg_ring_ymin = -1e30, double bg_ring_ymax = 1e30)
     {
         nx = active_nx; ny = active_ny; nz = active_nz;
         hx = cell_hx;   hy = cell_hy;   hz = cell_hz;
@@ -130,14 +131,18 @@ struct PPPMGravity {
             double wz1 = fz - iz0;
             double wz0 = 1.0 - wz1;
             for (int ix = 0; ix < nx; ++ix) {
-                // Fraction of cell [x_lo, x_hi] overlapping [bg_ring_xmin, bg_ring_xmax]
                 double xc = x0 + ix * hx;
                 double lo = std::max(xc - 0.5 * hx, bg_ring_xmin);
                 double hi = std::min(xc + 0.5 * hx, bg_ring_xmax);
-                double frac = std::max(0.0, (hi - lo) / hx);
-                if (frac <= 0.0) continue;
-                double cell_mass = bg_sigma_mass * hx * hy * frac;
+                double frac_x = std::max(0.0, (hi - lo) / hx);
+                if (frac_x <= 0.0) continue;
                 for (int iy = 0; iy < ny; ++iy) {
+                    double yc = y0 + iy * hy;
+                    double ylo = std::max(yc - 0.5 * hy, bg_ring_ymin);
+                    double yhi = std::min(yc + 0.5 * hy, bg_ring_ymax);
+                    double frac_y = std::max(0.0, (yhi - ylo) / hy);
+                    if (frac_y <= 0.0) continue;
+                    double cell_mass = bg_sigma_mass * hx * hy * frac_x * frac_y;
                     if (iz0 >= 0 && iz0 < nz)
                         h_ref[((size_t)ix * ny + iy) * nz + iz0] += (float)(cell_mass * wz0);
                     if (iz0 + 1 >= 0 && iz0 + 1 < nz)
@@ -491,7 +496,6 @@ __global__ void k_pp_short_range_sorted(
     int n_alive,
     const int* __restrict__ sorted_idx,
     const float4* __restrict__ sorted_pm,
-    const float* __restrict__ rad,
     const int* __restrict__ cell_start, const int* __restrict__ cell_end,
     int gnx, int gny, float g_inv_dx, float g_inv_dy,
     int span_x, int span_y,
@@ -592,7 +596,7 @@ __global__ void k_pp_short_range_sorted(
     az[orig_i] += (double)az_loc;
 }
 
-// Keep legacy helper for shearing_box.hpp compatibility (wraps sorted float4 kernel!)
+// Short-range PP dispatch shared by open-boundary PPPM and sheared-periodic box
 inline void compute_sr_sorted(
     PPPMGravity& pm, ParticleArrays& p, int n_alive,
     const SpatialGrid2D& grid, double Lx, double Ly, double shear_dy, double r_soft_min)
@@ -615,7 +619,7 @@ inline void compute_sr_sorted(
         span_y = std::min(grid.ny / 2 - 1, span_y);
     }
     hipLaunchKernelGGL(k_pp_short_range_sorted, dim3(grd), dim3(blk), 0, 0,
-        n_alive, grid.sorted_idx, pm.d_pos_m, p.rad,
+        n_alive, grid.sorted_idx, pm.d_pos_m,
         grid.cell_start, grid.cell_end,
         grid.nx, grid.ny, (float)grid.inv_dx, (float)grid.inv_dy,
         span_x, span_y, pm.periodic_xy, (float)Lx, (float)Ly, (float)shear_dy,

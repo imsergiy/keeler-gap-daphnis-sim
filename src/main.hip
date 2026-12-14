@@ -4,6 +4,7 @@
 #include "pppm_gravity.hpp"
 #include "shearing_box.hpp"
 #include "diagnostics.hpp"
+#include "upstream_inflow.hpp"
 
 #include <chrono>
 #include <cstring>
@@ -35,23 +36,10 @@ __global__ void k_daphnis_accel(
     az[i] = coeff * dz;
 }
 
-__global__ void k_half_kick(
-    int n, double dt_half,
-    double* __restrict__ vx, double* __restrict__ vy, double* __restrict__ vz,
-    const double* __restrict__ ax, const double* __restrict__ ay, const double* __restrict__ az,
-    const uint8_t* __restrict__ active)
-{
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n || !active[i]) return;
-    vx[i] += dt_half * ax[i];
-    vy[i] += dt_half * ay[i];
-    vz[i] += dt_half * az[i];
-}
-
 // Exact SEI Hill drift + streamline-matched inner A-ring boundary (x_ring_min) + exit/absorption handling
 __global__ void k_stream_drift_and_bounds(
     int n, double omega, double dt, double cos_wt, double sin_wt,
-    double x_ring_min, double x_dom_max, double y_min, double y_max,
+    double x_ring_min, double x_dom_max, double y_min, double y_max, double y_blowback,
     double gm_d, double xd, double yd, double zd, double r_daphnis2,
     double* __restrict__ px, double* __restrict__ py, double* __restrict__ pz,
     double* __restrict__ vx, double* __restrict__ vy, double* __restrict__ vz,
@@ -69,22 +57,20 @@ __global__ void k_stream_drift_and_bounds(
     // Check exit at downstream outlet, upstream blowback, or Daphnis impact
     double dxd = xi - xd, dyd = yi - yd, dzd = zi - zd;
     bool hit_moon = (dxd * dxd + dyd * dyd + dzd * dzd) < r_daphnis2;
-    if (yi >= y_max || yi < y_min - 5000.0 || xi > x_dom_max || hit_moon) {
+    if (yi >= y_max || yi < y_min - y_blowback || xi > x_dom_max || hit_moon) {
         active[i] = 0;
         int pos = atomicAdd(free_count, 1);
         free_slots[pos] = i;
         return;
     }
 
-    // Streamline-matched reflecting boundary at far-interior edge x_ring_min so outer wake does not reflect spuriously
+    // Streamline-matched reflecting boundary at x_ring_min prevents artificial wave reflections
     double b_wall = -x_ring_min;
     double x_wall = x_ring_min;
     double vx_wall = 0.0;
     if (yi > 0.0) {
         double A_wall = 2.24 * gm_d / (omega * omega * b_wall * b_wall);
         double phi = (2.0 * yi) / (3.0 * b_wall);
-        // Inner edge (x < 0): Daphnis pulls toward +x (gap), so streamline is x = -b + A*cos(phi)?
-        // Check: kick is +vx (toward Daphnis at x=0), so x(phi) = -b + A*sin(phi), vx = +omega*A*cos(phi)
         x_wall  = x_ring_min + A_wall * sin(phi);
         vx_wall = omega * A_wall * cos(phi);
     }
@@ -202,10 +188,13 @@ struct LiveInletFeeder {
 };
 
 __global__ void k_feed_inlet(
-    int n_res, double omega, double dt, double tile_ly, double y_min,
+    int n_res, double omega, double dt, double t_cur, double tile_ly, double y_min,
     const double* __restrict__ rx, double* __restrict__ ry, const double* __restrict__ rz,
     const double* __restrict__ rvx, const double* __restrict__ rvy, const double* __restrict__ rvz,
     const float* __restrict__ rrad, const float* __restrict__ rmass,
+    int up_nr, int up_nphi, double up_bmin, double up_bmax,
+    const double* __restrict__ up_dx, const double* __restrict__ up_dz,
+    const double* __restrict__ up_dvx, const double* __restrict__ up_dvy, const double* __restrict__ up_dvz,
     int cap, int* __restrict__ n_used,
     const int* __restrict__ free_slots, int* __restrict__ free_count,
     double* __restrict__ px, double* __restrict__ py, double* __restrict__ pz,
@@ -217,7 +206,7 @@ __global__ void k_feed_inlet(
     if (i >= n_res) return;
 
     double xi = rx[i];
-    double v_drift = -1.5 * omega * xi; // > 0 since xi < 0
+    double v_drift = -1.5 * omega * xi;
     double y_new = ry[i] + v_drift * dt;
     if (y_new < tile_ly) {
         ry[i] = y_new;
@@ -227,7 +216,6 @@ __global__ void k_feed_inlet(
     while (overshoot >= tile_ly) overshoot -= tile_ly;
     ry[i] = overshoot;
 
-    // Allocate a slot from free_slots stack, or bump n_used
     int slot = -1;
     int fc = atomicSub(free_count, 1);
     if (fc > 0) {
@@ -238,12 +226,35 @@ __global__ void k_feed_inlet(
     }
     if (slot < 0 || slot >= cap) return;
 
-    px[slot] = xi;
+    // Apply exact collisionless upstream perturbation (-45*b -> y_min) so particles enter with true infinite-approach Jacobi energy
+    double b = -xi;
+    double fr = (b - up_bmin) / fmax(1e-12, up_bmax - up_bmin) * (up_nr - 1);
+    fr = fmin((double)(up_nr - 1.0001), fmax(0.0, fr));
+    int ir = (int)fr;
+    double tr = fr - ir;
+
+    double phi = fmod(omega * t_cur, 2.0 * M_PI);
+    if (phi < 0.0) phi += 2.0 * M_PI;
+    double fp = (up_nphi > 1) ? (phi / (2.0 * M_PI) * up_nphi) : 0.0;
+    int ip0 = (int)fp % up_nphi;
+    int ip1 = (ip0 + 1) % up_nphi;
+    double tp = (up_nphi > 1) ? (fp - floor(fp)) : 0.0;
+
+    auto bilerp = [&](const double* tab) -> double {
+        double v00 = tab[ir * up_nphi + ip0],       v01 = tab[ir * up_nphi + ip1];
+        double v10 = tab[(ir + 1) * up_nphi + ip0], v11 = tab[(ir + 1) * up_nphi + ip1];
+        return (1.0 - tr) * ((1.0 - tp) * v00 + tp * v01) + tr * ((1.0 - tp) * v10 + tp * v11);
+    };
+
+    double dx_u = bilerp(up_dx), dz_u = bilerp(up_dz);
+    double dvx_u = bilerp(up_dvx), dvy_u = bilerp(up_dvy), dvz_u = bilerp(up_dvz);
+
+    px[slot] = xi + dx_u;
     py[slot] = y_min + overshoot;
-    pz[slot] = rz[i];
-    vx[slot] = rvx[i];
-    vy[slot] = rvy[i];
-    vz[slot] = rvz[i];
+    pz[slot] = rz[i] + dz_u;
+    vx[slot] = rvx[i] + dvx_u;
+    vy[slot] = rvy[i] + dvy_u;
+    vz[slot] = rvz[i] + dvz_u;
     ax[slot] = 0.0; ay[slot] = 0.0; az[slot] = 0.0;
     rad[slot] = rrad[i];
     mass[slot] = rmass[i];
@@ -275,10 +286,7 @@ inline void save_particle_summary_and_profiles(
     // edge wave amplitude, vertical percentiles (rms, p90, p95, p99, z_shadow), and size segregation
     const int n_bins = 220;
     double dy_bin = (cfg.y_max - cfg.y_min) / n_bins;
-    double r_split = 0.5 * (cfg.r_min + cfg.r_max);
-    if (cfg.q_size > 0.0 && cfg.r_max > cfg.r_min) {
-        r_split = std::sqrt(cfg.r_min * cfg.r_max); // geometric midpoint splits small vs large cleanly
-    }
+    double r_split = cfg.r_split_threshold();
 
     struct BinStats {
         std::vector<double> xs;     // all x near edge
@@ -565,6 +573,15 @@ void run_streaming_keeler(const SimConfig& cfg) {
     LiveInletFeeder inlet;
     inlet.init(eq, x_rmin, cfg.ring_width, cfg.y_min);
 
+    UpstreamInflowTable up_tab;
+    up_tab.build(0.95 * cfg.b_edge, 1.05 * (cfg.b_edge + cfg.ring_width), cfg.y_min,
+                 cfg.m_daphnis, cfg.r_daphnis, cfg.ae_daphnis, cfg.z_daphnis, cfg.z_phase);
+    up_tab.upload();
+    double u_dx0, u_dz0, u_dvx0, u_dvy0, u_dvz0;
+    up_tab.eval_host(cfg.b_edge, 0.0, u_dx0, u_dz0, u_dvx0, u_dvy0, u_dvz0);
+    printf("  Upstream inflow table (-45b -> y_min=%.1fm): edge dvy=%.4fm/s, dx=%.1fm\n",
+           cfg.y_min, u_dvy0, u_dx0);
+
     // 4. Spatial grid for collisions, short-range gravity, and 3D ray-tracing
     double dt = T_ORBIT / cfg.steps_per_orbit;
     double A_r_est = 2.24 * G_CONST * cfg.m_daphnis / (OMEGA_KEELER * OMEGA_KEELER * cfg.b_edge * cfg.b_edge);
@@ -594,13 +611,11 @@ void run_streaming_keeler(const SimConfig& cfg) {
     HIP_CHECK(hipMemset(cw.dpx, 0, cap * sizeof(double)));
     HIP_CHECK(hipMemset(cw.dpy, 0, cap * sizeof(double)));
     HIP_CHECK(hipMemset(cw.dpz, 0, cap * sizeof(double)));
-    HIP_CHECK(hipMemset(cw.hit_count, 0, cap * sizeof(int)));
     HIP_CHECK(hipMemset(cw.d_total_colls, 0, sizeof(unsigned long long)));
 
     // 5. Optional 3D open-boundary PPPM self-gravity
     PPPMGravity pm;
     if (cfg.self_gravity) {
-        // Leave 2-cell margin inside active PM grid so central differences never hit padding boundary
         double hx = Lx_dom / (cfg.pm_nx - 4);
         double hy = Ly_dom / (cfg.pm_ny - 4);
         double hz = (2.0 * cfg.z_box_half) / (cfg.pm_nz - 2);
@@ -614,15 +629,12 @@ void run_streaming_keeler(const SimConfig& cfg) {
                cfg.pm_nx, cfg.pm_ny, cfg.pm_nz, 2 * cfg.pm_nx, 2 * cfg.pm_ny, 2 * cfg.pm_nz,
                hx, hy, hz, sigma, r_cut);
         pm.init(cfg.pm_nx, cfg.pm_ny, cfg.pm_nz, pm_x0, pm_y0, pm_z0,
-                hx, hy, hz, sigma, r_cut, false, eq.sigma_actual, x_rmin, x_rmax);
+                hx, hy, hz, sigma, r_cut, false, eq.sigma_actual, x_rmin, x_rmax, cfg.y_min, cfg.y_max);
     }
 
     // 6. Diagnostic accumulation grids
     DiagnosticFields diag;
     diag.allocate(cfg.diag_nx, cfg.diag_ny, x_dmin, x_dmax, cfg.y_min, cfg.y_max);
-    double r_split = (cfg.q_size > 0.0 && cfg.r_max > cfg.r_min)
-        ? std::sqrt(cfg.r_min * cfg.r_max)
-        : (0.5 * (cfg.r_min + cfg.r_max));
 
     // 7. Main time-integration loop (symplectic r-RESPA: outer self-gravity every sg_stride steps,
     //    inner exact SEI Hill KDK + Daphnis + hard-sphere Bridges collisions every step!)
@@ -693,16 +705,18 @@ void run_streaming_keeler(const SimConfig& cfg) {
         daphnis_position(t_next, OMEGA_KEELER, cfg.ae_daphnis, cfg.z_daphnis, cfg.z_phase, xd, yd, zd);
         hipLaunchKernelGGL(k_stream_drift_and_bounds, dim3(grd), dim3(blk), 0, 0,
             n_slots, OMEGA_KEELER, dt, cos_wt, sin_wt,
-            x_rmin, x_dmax, cfg.y_min, cfg.y_max,
+            x_rmin, x_dmax, cfg.y_min, cfg.y_max, 0.25 * cfg.b_edge,
             gm_d, xd, yd, zd, r_daphnis2,
             p.x, p.y, p.z, p.vx, p.vy, p.vz, p.active,
             d_free_slots, d_free_count);
 
-        // Feed fresh equilibrated ring particles at upstream inlet y_min
+        // Feed fresh equilibrated ring particles with exact upstream (-45b -> y_min) Daphnis perturbation
         hipLaunchKernelGGL(k_feed_inlet, dim3((inlet.n_res + blk - 1) / blk), dim3(blk), 0, 0,
-            inlet.n_res, OMEGA_KEELER, dt, inlet.tile_ly, cfg.y_min,
+            inlet.n_res, OMEGA_KEELER, dt, t_next, inlet.tile_ly, cfg.y_min,
             inlet.res_x, inlet.res_y, inlet.res_z, inlet.res_vx, inlet.res_vy, inlet.res_vz,
             inlet.res_rad, inlet.res_mass,
+            up_tab.nr, up_tab.nphi, up_tab.b_min, up_tab.b_max,
+            up_tab.d_dx, up_tab.d_dz, up_tab.d_dvx, up_tab.d_dvy, up_tab.d_dvz,
             cap, d_n_used, d_free_slots, d_free_count,
             p.x, p.y, p.z, p.vx, p.vy, p.vz, p.ax, p.ay, p.az, p.rad, p.mass, p.active);
 
@@ -754,7 +768,7 @@ void run_streaming_keeler(const SimConfig& cfg) {
 
         // Sample Eulerian diagnostic fields over the final steady-state orbit
         if (step >= diag_start_step && ((step - diag_start_step) % diag_sample_stride == 0)) {
-            sample_diagnostics(diag, p, n_slots, r_split);
+            sample_diagnostics(diag, p, n_slots);
         }
 
         // Progress print at step 25 and once per orbit
@@ -791,14 +805,14 @@ void run_streaming_keeler(const SimConfig& cfg) {
     daphnis_position(total_steps * dt, OMEGA_KEELER, cfg.ae_daphnis, cfg.z_daphnis, cfg.z_phase, xd_end, yd_end, zd_end);
     double z_ray_top = std::max(cfg.z_box_half * 1.5, 40.0 * cfg.r_max);
 
-    // View 1: Moderate solar elevation (PIA08319 geometry: B'=15 deg, B=25 deg)
+    // View 1: Moderate solar elevation (PIA08319 geometry: B'=15 deg, B=20 deg)
     render_raytraced_view(
         prefix + "_ray_mod.bin", cfg.ray_nx, cfg.ray_ny, cfg.ray_spp,
         x_dmin, x_dmax, cfg.y_min, cfg.y_max, z_ray_top,
         cfg.sun_elev_mod_deg, 0.0, cfg.cam_elev_mod_deg, 0.0,
         xd_end, yd_end, zd_end, cfg.r_daphnis, p, grid);
 
-    // View 2: Grazing equinox solar elevation (Daphnis_edge_wave_shadows geometry: B'=2.0 deg)
+    // View 2: Grazing equinox solar elevation (Daphnis_edge_wave_shadows geometry)
     render_raytraced_view(
         prefix + "_ray_eq_low.bin", cfg.ray_nx, cfg.ray_ny, cfg.ray_spp,
         x_dmin, x_dmax, cfg.y_min, cfg.y_max, z_ray_top,
@@ -818,6 +832,7 @@ void run_streaming_keeler(const SimConfig& cfg) {
     if (cfg.self_gravity) pm.free_all();
     cw.free_all();
     grid.free_all();
+    up_tab.free_all();
     inlet.free_all();
     HIP_CHECK(hipFree(d_free_slots));
     HIP_CHECK(hipFree(d_free_count));
@@ -833,9 +848,15 @@ int main(int argc, char** argv) {
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
-        auto next_d = [&]() -> double { return std::atof(argv[++i]); };
-        auto next_i = [&]() -> int    { return std::atoi(argv[++i]); };
-        auto next_s = [&]() -> std::string { return std::string(argv[++i]); };
+        auto require_arg = [&]() {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Missing value for %s\n", a.c_str());
+                std::exit(1);
+            }
+        };
+        auto next_d = [&]() -> double { require_arg(); return std::atof(argv[++i]); };
+        auto next_i = [&]() -> int    { require_arg(); return std::atoi(argv[++i]); };
+        auto next_s = [&]() -> std::string { require_arg(); return std::string(argv[++i]); };
 
         if (a == "--name") cfg.run_name = next_s();
         else if (a == "--out") cfg.out_dir = next_s();

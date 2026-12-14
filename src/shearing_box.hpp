@@ -148,7 +148,7 @@ __global__ void k_cic_interp_sheared(
     az[i] += -dphi_dz;
 }
 
-__global__ void k_sbox_kick(
+__global__ void k_half_kick(
     int n, double dt_half,
     double* __restrict__ vx, double* __restrict__ vy, double* __restrict__ vz,
     const double* __restrict__ ax, const double* __restrict__ ay, const double* __restrict__ az,
@@ -280,7 +280,6 @@ inline EquilibratedBox run_shearing_box(const SimConfig& cfg, double Lx, double 
     HIP_CHECK(hipMemset(cw.dpx, 0, N * sizeof(double)));
     HIP_CHECK(hipMemset(cw.dpy, 0, N * sizeof(double)));
     HIP_CHECK(hipMemset(cw.dpz, 0, N * sizeof(double)));
-    HIP_CHECK(hipMemset(cw.hit_count, 0, N * sizeof(int)));
     HIP_CHECK(hipMemset(cw.d_total_colls, 0, sizeof(unsigned long long)));
 
     // Optional sheared-periodic 3D PPPM self-gravity
@@ -346,7 +345,7 @@ inline EquilibratedBox run_shearing_box(const SimConfig& cfg, double Lx, double 
         double shear_dy = std::fmod(1.5 * OMEGA_KEELER * Lx * t_next, Ly);
         if (shear_dy > 0.5 * Ly) shear_dy -= Ly;
 
-        hipLaunchKernelGGL(k_sbox_kick, dim3(grd), dim3(blk), 0, 0,
+        hipLaunchKernelGGL(k_half_kick, dim3(grd), dim3(blk), 0, 0,
             N, 0.5 * dt, p.vx, p.vy, p.vz, p.ax, p.ay, p.az, p.active);
         hipLaunchKernelGGL(k_sbox_drift_wrap, dim3(grd), dim3(blk), 0, 0,
             N, OMEGA_KEELER, dt, cos_wt, sin_wt,
@@ -359,7 +358,7 @@ inline EquilibratedBox run_shearing_box(const SimConfig& cfg, double Lx, double 
                            cfg.coll_passes, no_diag);
         if (cfg.self_gravity) {
             eval_sg(shear_dy);
-            hipLaunchKernelGGL(k_sbox_kick, dim3(grd), dim3(blk), 0, 0,
+            hipLaunchKernelGGL(k_half_kick, dim3(grd), dim3(blk), 0, 0,
                 N, 0.5 * dt, p.vx, p.vy, p.vz, p.ax, p.ay, p.az, p.active);
         }
     }

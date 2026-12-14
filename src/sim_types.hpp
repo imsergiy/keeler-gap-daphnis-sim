@@ -26,7 +26,6 @@
 
 // Physical constants (SI units)
 constexpr double G_CONST       = 6.67430e-11;
-constexpr double GM_SATURN     = 3.7931187e16;
 constexpr double A0_KEELER     = 1.365055e8;        // 136,505.5 km
 constexpr double OMEGA_KEELER  = 1.2241e-4;         // rad/s (includes Saturn J2; T = 51,329 s)
 constexpr double T_ORBIT       = 2.0 * M_PI / OMEGA_KEELER;
@@ -49,7 +48,7 @@ struct SimConfig {
     double b_edge      = 21000.0;   // Unperturbed gap half-width (m)
     double ring_width  = 9000.0;    // Active radial ring width (m)
     double gap_margin  = 4000.0;    // Empty gap space tracked inside -b_edge (m)
-    double y_min       = -40000.0;  // Upstream inlet (m)
+    double y_min       = -84000.0;  // Upstream inlet (-4 b_edge, paired with exact -40b->y_min inflow table)
     double y_max       = 1040000.0; // Downstream outlet (m, ~5.25 orbits)
     double z_box_half  = 2200.0;    // Vertical PM half-height (m)
 
@@ -94,12 +93,17 @@ struct SimConfig {
     int    diag_ny = 1080;
     int    ray_nx  = 256;
     int    ray_ny  = 2048;
-    int    ray_spp = 8;
+    int    ray_spp = 32;
     double sun_elev_mod_deg = 15.0; // PIA08319 moderate solar elevation
     double cam_elev_mod_deg = 20.0;
     double sun_elev_eq_deg  = 1.2;  // Equinox grazing solar elevation (PIA11654/11664)
     double cam_elev_eq_deg  = 30.0;
     uint64_t seed = 42;
+
+    double r_split_threshold() const {
+        if (q_size <= 0.0 || r_max <= r_min * 1.0001) return r_max * 1.01;
+        return std::sqrt(r_min * r_max);
+    }
 
     double x_ring_min() const { return -(b_edge + ring_width); }
     double x_ring_max() const { return -b_edge; }

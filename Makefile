@@ -8,10 +8,10 @@ all: build/keeler_sim build/test_physics
 build:
 	mkdir -p build
 
-build/keeler_sim: src/main.hip src/sim_types.hpp src/spatial_grid.hpp src/collisions.hpp src/pppm_gravity.hpp src/shearing_box.hpp src/diagnostics.hpp | build
+build/keeler_sim: src/main.hip src/sim_types.hpp src/spatial_grid.hpp src/collisions.hpp src/pppm_gravity.hpp src/shearing_box.hpp src/diagnostics.hpp src/upstream_inflow.hpp | build
 	$(HIPCC) $(HIPFLAGS) src/main.hip $(LDFLAGS) -o $@
 
-build/test_physics: tests/test_physics.hip src/sim_types.hpp src/spatial_grid.hpp src/collisions.hpp src/pppm_gravity.hpp src/shearing_box.hpp | build
+build/test_physics: tests/test_physics.hip src/sim_types.hpp src/spatial_grid.hpp src/collisions.hpp src/pppm_gravity.hpp src/shearing_box.hpp src/upstream_inflow.hpp | build
 	$(HIPCC) $(HIPFLAGS) tests/test_physics.hip $(LDFLAGS) -o $@
 
 test: build/test_physics
